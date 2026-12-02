@@ -433,8 +433,8 @@ try {
         State: r.state,
         FI: r.fi,
         'Loan Amount': Number(r.loan_amount) || 0,
-        APR: Number(r.apr) || null,
-        'Lender Fee': Number(r.lender_fee_pct) || null,
+        APR: r.apr == null ? null : Number(r.apr),
+        'Lender Fee': r.lender_fee_pct == null ? null : Number(r.lender_fee_pct),
         LTV: Number(r.ltv) || null,
         'Account Number': r.account_number || '',
         Gap: productDollars(r.gap_amount),
@@ -507,6 +507,12 @@ try {
 } catch (e) {
   console.error('[SB monthly] monthly_kpis fetch error:', e);
 }
+
+  // Stored averages can predate a corrected funded-file upload.
+  if (fundedRawRows.length) {
+    const calculated = { fundedRawRows, kpis };
+    recomputeKpisFromFunded(calculated);
+  }
 
   if (showsProductColumns(year, month)) attachProductAmounts(dealers, fundedRawRows);
 
@@ -1595,10 +1601,10 @@ function formatFundedCell(v, kind) {
 }
 function fundedFeeAsPct(r) {
   const raw = r?.['Lender Fee'] ?? r?.lender_fee_pct;
-  if (raw == null || raw === '') return null;
+  if (raw == null || String(raw).trim() === '') return null;
   const n = Number(String(raw).replace(/[^\d.-]/g, ''));
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return n <= 1 ? n * 100 : n;
+  if (!Number.isFinite(n)) return null;
+  return n;
 }
 function fundedFeeDollars(r) {
   const pct = fundedFeeAsPct(r);
@@ -2613,15 +2619,21 @@ function buildSnapshotFromRows(mapping, rows, year, month) {
   const fundedRawRows   = []; // for Avg APR(Funded), amounts, FI $ by month
   const approvedRawRows = []; // for Avg LTV(Approved)
 
+  let excludedApplications = 0;
   rows.forEach((r) => {
-    const dealer = String(r[mapping.dealer] ?? '').trim() || '(Unknown Dealer)';
-    const state  = String(r[mapping.state]  ?? '').trim().toUpperCase() || '??';
+    const dealer = String(r[mapping.dealer] ?? '').trim();
+    const state = normalizeState(r[mapping.state]);
+    if (!dealer || !/^[A-Z]{2}$/.test(state)) {
+      excludedApplications += 1;
+      return;
+    }
     const cif    = pickCifFromRow(r, mapping.cif);
     const status = normStatus(r[mapping.status]);
     const loan   = num(r[mapping.loan]);
     const apr    = num(r[mapping.apr]);
     const fee    = num(r[mapping.fee]);
-    const ltv    = num(r[mapping.ltv]);
+    const ltvText = String(r[mapping.ltv] ?? '').trim().replace(/[^\d.-]/g, '');
+    const ltv = ltvText && Number.isFinite(Number(ltvText)) ? Number(ltvText) : null;
     const fi     = normFI(r[mapping.fi]);
 
     // Dealer tallies
@@ -2796,6 +2808,7 @@ const avgDiscountPctFunded = _avgFrom(fundedRawRows, ['Discount', 'Lender Fee', 
 
   return {
     id, year, month,
+    excludedApplications,
     meta: { year, month },
     mapping,
     totals: { totalApps, approved, counter, pending, denial, funded },
@@ -3014,49 +3027,25 @@ function collectReviewedAccepted(includeReviewed = false) {
   return accepted;
 }
 // ====== Compute funded APR & Lender Fee (Discount %) for KPI tiles ======
+function uploadedFeePercent(value, column, loanAmount) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const amount = Number(text.replace(/[^\d.-]/g, ''));
+  if (!Number.isFinite(amount)) return null;
+  if (text.includes('%') || /percent|pct|discount|%/i.test(column || '')) return amount;
+  if (amount <= 1) return amount * 100;
+  return loanAmount > 0 ? amount / loanAmount * 100 : null;
+}
 function recomputeKpisFromFunded(snap) {
   if (!snap || !Array.isArray(snap.fundedRawRows)) return;
-
-  const rows = snap.fundedRawRows || [];
-  if (!rows.length) return;
-
-  const toNum = (v) => {
-    if (v == null || v === '') return null;
-    const s = String(v).trim().replace(/,/g, '').replace(/[^0-9.\-]/g, '');
-    if (!s) return null;
-    const n = Number(s);
-    if (!Number.isFinite(n)) return null;
-    return n > 100 ? n / 100 : n;
-  };
-
-  const aprKey = Object.keys(rows[0]).find(k => /apr/i.test(k));
-  const feeKey = Object.keys(rows[0]).find(k => /(discount|lender\s*fee)/i.test(k));
-
-  const aprVals = [];
-  const feeVals = [];
-
-  for (const r of rows) {
-    const apr = toNum(r[aprKey]);
-    const fee = toNum(r[feeKey]);
-    if (apr != null) aprVals.push(apr);
-    if (fee != null) feeVals.push(fee);
-  }
-
-  const avg = (arr) => {
-    const vals = arr.filter(v => v != null);
-    return vals.length ? vals.reduce((a,b)=>a+b,0) / vals.length : null;
-  };
-
+  const rows = snap.fundedRawRows;
+  const fees = summarizeLenderFee(rows);
+  const apr = summarizeAprLoan(rows);
   snap.kpis = snap.kpis || {};
-  snap.kpis.avgAPRFunded = avg(aprVals);
-  snap.kpis.avgDiscountPctFunded = avg(feeVals);
-
-  // Back-compat for other parts of the UI
-  snap.kpis.avgAPR = snap.kpis.avgAPRFunded;
-  snap.kpis.avgDiscountPct = snap.kpis.avgDiscountPctFunded;
-
-  // Debugging (optional)
-  console.log('[KPI recompute] Avg APR:', snap.kpis.avgAPRFunded, 'Avg Fee:', snap.kpis.avgDiscountPctFunded);
+  snap.kpis.avgAPRFunded = apr.avgApr;
+  snap.kpis.avgDiscountPctFunded = fees.avgPct;
+  snap.kpis.avgAPR = apr.avgApr;
+  snap.kpis.avgDiscountPct = fees.avgPct;
 }
 // ====== /Compute funded APR & Lender Fee (Discount %) ======
 
@@ -3620,6 +3609,15 @@ function pickFunded(r, key) {
 function matchAndMergeFundedIntoSnapshot(snap) {
   if (!fundedParsed.rows?.length) return { merged: 0, exact:0, high:0, review:0, unmatched:0 };
 
+  // A newly uploaded funded file replaces the prior funded calculation.
+  snap.fundedRawRows = [];
+  (snap.dealerRows || []).forEach((row) => {
+    row.funded = 0;
+    row.funded_amount = 0;
+    row.gapAmt = 0;
+    row.warrantyAmt = 0;
+  });
+
   // PHASE 4: ID-first matching — no more fuzzy/dice similarity
   // Build byDealerId index from snapshot rows that have a dealer_id
   const byDealerId = new Map(); // dealer_id -> snap dealer row
@@ -3654,14 +3652,8 @@ function matchAndMergeFundedIntoSnapshot(snap) {
       return;
     }
 
-    let feePct = null;
-    const feeStr = String(fee||'').trim();
-    if (feeStr) {
-      const asNum = parseNumber(feeStr);
-      if (/%/.test(feeStr)) feePct = asNum/100;
-      else if (asNum<=1)    feePct = asNum;
-      else if (isFinite(amt) && amt>0) feePct = asNum/amt;
-    }
+    const feePercent = uploadedFeePercent(fee, fundedMapping.fee, amt);
+    const feePct = feePercent == null ? null : feePercent / 100;
 
     const mapKey = dealer + '|' + state;
     const cif    = pickCifFromRow(r, fundedMapping.cif);
@@ -3744,7 +3736,7 @@ function matchAndMergeFundedIntoSnapshot(snap) {
       Status: 'funded',
       'Loan Amount': x.amt,
       APR: isFinite(x.apr) ? x.apr : null,
-      'Lender Fee': isFinite(x.feePct) ? (x.feePct*100).toFixed(3)+'%' : '',
+      'Lender Fee': x.feePct != null ? x.feePct * 100 : null,
       LTV: '', // if your funded sheet has it, map it too later
       'Account Number': x.account || '',
       Gap: x.gap || 0,
@@ -3809,6 +3801,7 @@ function matchAndMergeFundedIntoSnapshot(snap) {
   snap.kpis.avgFundedAmount = fundedArr.length ? (snap.kpis.totalFunded / fundedArr.length) : null;
   snap.kpis.avgAPR = aprArr.length ? (aprArr.reduce((a,b)=>a+b,0)/aprArr.length) : null;
   snap.kpis.avgDiscountPct = feePctArr.length ? (feePctArr.reduce((a,b)=>a+b,0)/feePctArr.length) : null;
+  recomputeKpisFromFunded(snap);
 
  return {
   merged: accepted.length,
@@ -3878,16 +3871,8 @@ function mergeFundedIntoSnapshot(snap, fundedParsed, fundedMapping, opts) {
       target.gapAmt = (target.gapAmt || 0) + gapV;
       target.warrantyAmt = (target.warrantyAmt || 0) + warrantyV;
 
-      // fee % can be like "x%" or just a number
-      const s = String(get(r,'fee')||'');
-      let feePct = null;
-      if (/%/.test(s)) feePct = parseFloat(s.replace('%',''));
-      else {
-        // if a dollar fee column is mapped, treat as $ and convert to percent of loan if possible
-        const feeDollars = parseMoney(s);
-        if (feeDollars && amt) feePct = (feeDollars/amt)*100;
-      }
-      if (Number.isFinite(feePct)) feePctArr.push(feePct);
+      const feePct = uploadedFeePercent(get(r, 'fee'), fundedMapping.fee, amt);
+      if (feePct != null) feePctArr.push(feePct);
       // also add a raw funded row so downstream sections (like High-Value Funded Deals) can see it
 snap.fundedRawRows.push({
   Dealer: target.dealer,
@@ -3895,7 +3880,7 @@ snap.fundedRawRows.push({
   Status: 'funded',
   'Loan Amount': amt,
   APR: Number.isFinite(aprV) ? aprV : '',
-  'Lender Fee': (feePct != null && Number.isFinite(feePct)) ? (feePct * 100).toFixed(3) + '%' : '',
+  'Lender Fee': feePct,
   LTV: Number.isFinite(ltvV) ? ltvV : '',
   'Account Number': accountV,
   Gap: gapV,
@@ -4328,6 +4313,11 @@ try {
     let html = '<div class="p-4 space-y-4">';
     
     // Show summary
+    if (lastBuiltSnapshot.excludedApplications) {
+      html += '<div class="text-amber-700 mb-3">Excluded ' +
+        lastBuiltSnapshot.excludedApplications +
+        ' application row(s) with a missing dealer or invalid state. Correct the source file and reupload to include them.</div>';
+    }
     html += '<div class="text-sm font-semibold mb-2">';
     if (!hasIssues) {
       html += '✅ All dealers matched successfully!';
